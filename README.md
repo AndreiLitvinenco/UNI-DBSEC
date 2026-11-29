@@ -1,5 +1,41 @@
-<p style="text-align: center;">uni-db-security</p>
-<p style="text-align: center;">This repository will hold scripts and configurations for the DB Security course.</p>
+<p align="center", size="bold"><b>UNI-DBSEC</b></p>
+<p align="center">This repository will hold scripts, configs and final project for the DB Security course.</p>
+
+### Structure
+```
+.
+├── .github/
+│   └── workflows/
+│       └── release.yml         
+├── .devcontainer/
+│   ├── Dockerfile              
+│   └── devcontainer.json               
+├── .vscode/
+│   └── settings.json
+├── labwork/
+├── lab-project/
+│   └── database/
+│       ├── scripts/
+│       ├── images/
+│           └── diagram.png 
+│       ├── docker-compose.yml 
+│       └── slides.md              
+│   └── essay/
+│       ├── images/
+│       ├── pages/
+│       ├── main.tex
+│       ├── references.bib
+│       └── slides.md    
+├── docker-compose.yml
+├── .gitignore
+└── README.md                     
+```
+
+### Tasks
+- [ ] TBE
+
+<details>
+<summary>quick setup and commands for oracle db 26ai via docker</summary>
 
 ### Quick install
 ```
@@ -30,3 +66,5 @@ sqlplus sys/<passwd>@//localhost:<port>/<sid> as sysdba
 ```
 docker exec oracle-db ./setPassword.sh <new passwd>
 ```
+
+</details>
