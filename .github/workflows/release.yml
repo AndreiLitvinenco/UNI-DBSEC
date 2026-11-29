@@ -1,0 +1,37 @@
+name: Build and update releases
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # for uploading to releases
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile LaTeX
+        uses: xu-cheng/latex-action@v3 #TBE UPDATE THIS TO SHA
+        with:
+          root_file: ./lab-project/essay/main.tex
+
+      - name: Build marp slides
+        uses: docker://marpteam/marp-cli:latest
+        with:
+          args: --theme-set themes --html ./lab-project/essay/slides.md -o slides.html
+        env:
+          MARP_USER: root:root
+
+      - name: Upload to Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest
+          body: "Automated build from workflow_dispatch."
+          files: |
+            main.pdf
+            slides.html
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
