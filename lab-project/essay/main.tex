@@ -1,0 +1,63 @@
+\documentclass[a4paper,9pt,twocolumn,english]{extarticle}
+%---------------------------------------------------------
+\usepackage{babel}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{graphicx}
+\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage{bm}
+\usepackage{titling}
+\usepackage[left=1.68cm, right=1.68 cm, top=1.75cm, bottom=1.75cm]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\setlength{\columnsep}{1cm}
+%---------------------------------------------------------
+% Equation reference, e.g. (1)
+\newcommand{\eref}[1]{(\ref{#1})}
+%---------------------------------------------------------
+\pretitle{\begin{center}\Large\bfseries}
+\posttitle{\end{center}}
+\title{\huge Beyond the Host Firewall: Lessons from a Ransomware Incident on a Misconfigured Dockerized MySQL Instance}
+
+\author{
+    Andrei Litvinenco\\
+    \footnotesize Computer Science Department, University of Bucharest, Romania
+}
+
+\date{\empty} % no need for a date
+
+\begin{document}
+
+\twocolumn[{%
+  \begin{@twocolumnfalse}
+    \begin{center}
+      {\huge\bfseries\thetitle\par}
+      \vskip 0.8em
+      {\theauthor\par}
+      \ifx\thedate\empty\else\vskip 0.4em{\thedate\par}\fi
+    \end{center}
+    \vskip 1em
+    \begin{center}
+      \textbf{Abstract}
+    \end{center}
+    \vskip 0.3em
+    \noindent\begin{minipage}{\textwidth}
+      \input{pages/1-abstract}
+    \end{minipage}
+    \vskip 1.2em
+  \end{@twocolumnfalse}
+}]
+
+\input{pages/2-introduction.tex}
+\input{pages/3-background-threat-model.tex}
+\input{pages/4-anatomy-of-misconfiguration.tex}
+\input{pages/5-incident-reconstruction-kill-chain.tex}
+\input{pages/6-mitigations.tex}
+\input{pages/7-conclusion.tex}
+\input{pages/8-ai-usage.tex}
+
+\bibliography{references}
+\bibliographystyle{plain}
+
+\end{document}
