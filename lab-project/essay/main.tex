@@ -11,7 +11,47 @@
 \usepackage[left=1.68cm, right=1.68 cm, top=1.75cm, bottom=1.75cm]{geometry}
 \usepackage{booktabs}
 \usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
 \setlength{\columnsep}{1cm}
+%---------------------------------------------------------
+% YAML code listing style
+\definecolor{yamlkey}{RGB}{24, 90, 157}
+\definecolor{yamlstr}{RGB}{34, 134, 58}
+\definecolor{yamlcomment}{RGB}{106, 115, 125}
+\definecolor{codebg}{RGB}{248, 249, 250}
+\definecolor{codeframe}{RGB}{220, 224, 228}
+
+\lstdefinelanguage{YAML}{
+  keywords={services,image,container_name,environment,ports,volumes,healthcheck,test,timeout,retries,interval},
+  keywordstyle=\color{yamlkey}\bfseries,
+  alsoletter={_-},
+  sensitive=true,
+  morecomment=[l]{\#},
+  commentstyle=\color{yamlcomment}\itshape,
+  morestring=[b]",
+  morestring=[b]',
+  stringstyle=\color{yamlstr}
+}
+
+\lstdefinestyle{yamlstyle}{
+  language=YAML,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  basicstyle=\ttfamily\scriptsize,
+  columns=fixed,
+  basewidth=0.52em,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  tabsize=2,
+  aboveskip=0.8em,
+  belowskip=0.8em,
+  xleftmargin=0.4em,
+  xrightmargin=0.4em,
+  captionpos=t
+}
 %---------------------------------------------------------
 % Equation reference, e.g. (1)
 \newcommand{\eref}[1]{(\ref{#1})}
