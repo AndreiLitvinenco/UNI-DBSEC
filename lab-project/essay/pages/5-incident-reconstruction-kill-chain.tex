@@ -1,1 +1,66 @@
-\section{KIll Chain Analysis}
+\section{Incident Reconstruction and Kill Chain Analysis}
+\label{sec:incident-reconstruction}
+
+The compromised environment belonged to a collaborative game server project comprising a web frontend, a backend API, an Nginx reverse proxy separating Production and Staging, and a database layer. Continuous delivery (CD) was automated through Github Actions workflows deploying to a virtual private server (VPS) running Ubuntu Linux (22.04 or 24.04~LTS; exact point release not recorded) with a current Docker Engine release at the time of the incident. Frontend and backend services were managed via \texttt{systemd}, centralizing application-level logs in \texttt{journalctl} and enabling automated restart on crash.
+
+While Production relied on a separate remote database server with stricter hardening controls, the Staging database was isolated in a local Docker container deployed via Docker Compose using the mutable \texttt{mysql:latest} image tag (\texttt{container\_name: mysql-container}). The manifest (Listing~\ref{lst:vulnerable-compose}) defined \texttt{MYSQL\_DATABASE=vcv\_db}, set the administrative secret to the trivial string \texttt{MYSQL\_ROOT\_PASSWORD=password} without declaring a separate least-privilege \texttt{MYSQL\_USER}, and published port \texttt{"3306:3306"} across all host interfaces (\texttt{0.0.0.0}) without a custom internal-only Docker network. Persistence relied on a named volume (\texttt{mysql-data:/var/lib/mysql}), paired with \texttt{./init-scripts:/docker-entrypoint-initdb.d} for initial schema seeding.
+
+Host-level perimeter security depended solely on \texttt{ufw} rules explicitly allowing inbound TCP traffic on ports \texttt{22} (SSH), \texttt{80} (HTTP), and \texttt{443} (HTTPS) from any source, with no manual \texttt{iptables} hardening (such as \texttt{DOCKER-USER} rules) and no dedicated database monitoring or alerting. Operational health checking inside Compose consisted exclusively of a liveness probe executing \texttt{mysqladmin ping -h localhost} (every \texttt{5s}, \texttt{10s} timeout, \texttt{10} retries). Because this probe only verifies that the \texttt{mysqld} daemon answers a local ping, the container could continue reporting \texttt{healthy} even after application tables were dropped or replaced.
+
+\subsection{Chronological Incident Reconstruction}
+The compromise recurred across three distinct discovery cycles, each separated by roughly one week or less, before direct database inspection revealed the true cause. Crucially, the team routinely exercised Staging immediately after Github Actions CI runs, creating a spurious temporal correlation between deployments and database failures.
+
+\paragraph{Cycle~1: Authentication Failures and Misdiagnosis.}
+Prior to the incident, Staging setup had already required troubleshooting Cross-Origin Resource Sharing (CORS) errors. When the first compromise surfaced during post-CI testing, however, the frontend exhibited neither a CORS fault nor an unhandled HTTP~500 server error; instead, it reported \emph{``incorrect credentials''} for both a seeded test account and a personal dummy account. Inspecting \texttt{journalctl} showed no routing failures or crashes across the \texttt{systemd}-managed frontend and backend, while the MySQL daemon itself remained responsive. Because the Compose specification and related files resided in the same VPS directory as the backend code deployed by Github Actions, the team hypothesized that CI scripts were appending to or modifying co-located files and interfering with the container. They reset the container and re-ran the auto-population scripts to restore test data, unintentionally redeploying the exact same port mapping and weak \texttt{root} password.
+
+\paragraph{Cycle~2: Recurrence After Post-CI Testing and Directory Isolation.}
+Within approximately one week, another post-CI test session reproduced the same authentication failure. Still attributing the outage to deployment-pipeline interference, the team relocated the MySQL Compose configuration and container artifacts into a separate directory outside the Github Actions backend workspace to isolate the database lifecycle from automated pushes. Because the published port (\texttt{3306/tcp}) and trivial \texttt{root} credential remained unchanged, the container was re-exposed immediately.
+
+\paragraph{Cycle~3: Direct Inspection and Root-Cause Identification.}
+After a third interval of less than a week following CI activity, logins failed again despite directory separation, falsifying the filesystem-interference hypothesis. Connecting directly to the MySQL instance revealed that the Staging dataset had been replaced by a table named \texttt{RECOVER\_YOUR\_DATA}, containing a ransom note claiming the database had been encrypted and exfiltrated and demanding payment to a specified Bitcoin wallet address. (No screenshot or verbatim copy of the ransom note was preserved.) Auditing the Compose manifest alongside host-firewall behavior exposed the compound root cause:
+\begin{enumerate}
+    \item \textbf{Public Interface Binding:} Declaring \texttt{"3306:3306"} bound the container's database listener to \texttt{0.0.0.0:3306}, exposing it on the VPS public IP rather than loopback.
+    \item \textbf{Silent \texttt{ufw} Bypass:} Although \texttt{ufw} allowed only ports \texttt{22}, \texttt{80}, and \texttt{443}, Docker's dedicated \texttt{iptables} NAT and \texttt{DOCKER} forwarding chains routed inbound traffic destined for \texttt{3306/tcp} straight to the container bridge ahead of \texttt{ufw}'s \texttt{INPUT} chain rules.
+    \item \textbf{Trivial Administrative Credentials:} \texttt{MYSQL\_ROOT\_PASSWORD=password} configured a top-frequency dictionary password on the \texttt{root} account, which the official MySQL Docker entrypoint exposes for remote connections (wildcard host) when initialized, under the mistaken belief that \texttt{ufw} prevented external access.
+\end{enumerate}
+
+\paragraph{Immediate Containment and Blast Radius.}
+Containment consisted of replacing the weak password with strong credentials and restricting port publication strictly to the loopback interface (\texttt{127.0.0.1:3306:3306}) so external hosts could no longer reach the listener. Because Production operated on a separate, more tightly secured remote database server, the incident affected only reproducible Staging test data stored in the \texttt{mysql-data} volume; Production integrity and availability remained untouched. More comprehensive network-layer defenses, such as Docker-aware \texttt{ufw} integration and internal-only Docker networks that eliminate published database ports, were identified afterward and are analyzed in Section~\ref{sec:mitigations}.
+
+\begin{table*}[t]
+\centering
+\caption{Chronological summary of the three incident cycles observed in the Staging \texttt{mysql-container} deployment.}
+\label{tab:incident-timeline}
+\small
+\begin{tabular}{p{1.5cm} p{3.0cm} p{3.3cm} p{3.8cm} p{4.0cm}}
+\toprule
+\textbf{Cycle} & \textbf{Detection \& Symptom} & \textbf{Working Hypothesis} & \textbf{Action Taken} & \textbf{Outcome / Residual Risk} \\
+\midrule
+Cycle~1 & Post-CI test; frontend showed \emph{``incorrect credentials''} (no HTTP~500 or CORS fault); \texttt{journalctl} clean. & Github Actions appending/modifying files in shared backend directory disrupted Docker. & Reset container and re-ran auto-population scripts to restore test data. & Service briefly restored; \texttt{0.0.0.0:3306} binding and \texttt{MYSQL\_ROOT\_PASSWORD=password} persisted. \\
+\addlinespace
+Cycle~2 & $\leq$1~week later after CI run; identical login rejection on seeded and dummy accounts. & Ongoing filesystem interference from co-located CI/CD backend deployments. & Moved MySQL container and Compose files into a dedicated directory. & Exposure unchanged; direct database inspection still deferred. \\
+\addlinespace
+Cycle~3 & $\leq$1~week later; direct DB connection revealed \texttt{RECOVER\_YOUR\_DATA} ransom table. & Automated external ransomware via \texttt{ufw} bypass and weak \texttt{root} auth (verified in Listing~\ref{lst:vulnerable-compose}). & Restricted port binding to \texttt{127.0.0.1:3306:3306} and rotated to strong credentials. & External exposure closed; blast radius limited to Staging test data (Production unaffected). \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Kill Chain Analysis}
+The observed artifact pattern matches opportunistic, automated database extortion targeting publicly reachable MySQL instances. Because raw query logs and packet captures were not collected during the incident window, the early stages below represent the analytical reconstruction consistent with the verified Compose flaws and the resulting \texttt{RECOVER\_YOUR\_DATA} table:
+
+\begin{enumerate}
+    \item \textbf{Reconnaissance (Automated Port Scanning):} Internet-wide scanners continuously probe public IPv4 addresses for open \texttt{3306/tcp} listeners. Despite \texttt{ufw} permitting only ports \texttt{22}, \texttt{80}, and \texttt{443}, Docker's \texttt{NAT}/\texttt{DNAT} and \texttt{FORWARD} chain rules answered inbound probes to the Staging container directly.
+    \item \textbf{Initial Access (Credential Brute Force):} Upon detecting the MySQL service banner, automated tooling attempted logins using common credential dictionaries. Because \texttt{MYSQL\_ROOT\_PASSWORD} was set to \texttt{password}, administrative authentication succeeded without exploiting any MySQL software vulnerability or container escape.
+    \item \textbf{Execution and Impact (Application-Layer Masking):} Once authenticated with \texttt{root} privileges, the attacker altered or removed the Staging records and created the \texttt{RECOVER\_YOUR\_DATA} table containing the ransom message. Because the \texttt{mysqld} process remained alive (keeping \texttt{mysqladmin ping} green) and the application returned \emph{``incorrect credentials''} rather than crashing with an HTTP~500 error, the destruction appeared to users as a failed authentication state rather than an outage or intrusion.
+    \item \textbf{Extortion Attempt:} The injected note claimed that the data had been encrypted and exfiltrated and demanded Bitcoin payment for recovery. Notably, automated database-extortion scripts frequently wipe tables and issue boilerplate exfiltration claims to pressure victims; without outbound network telemetry or MySQL logs, genuine exfiltration cannot be distinguished from destructive wipe-and-bluff behavior. In either case, extortion leverage was eliminated because \texttt{vcv\_db} held only synthetic Staging data.
+    \item \textbf{Implicit Persistence Across Resets:} No host-level backdoor was required to survive Cycles~1 and~2. Because the Compose manifest re-instantiated the same \texttt{0.0.0.0:3306} binding and hardcoded password on reset, automated scanners could rediscover and overwrite the freshly populated container repeatedly until Cycle~3 corrected both defects. Moreover, note that with the persistent named volume \texttt{mysql-data:/var/lib/mysql}, simply restarting the container preserves the compromised state unless the volume itself is cleared so \texttt{/docker-entrypoint-initdb.d} executes again.
+\end{enumerate}
+
+\subsection{Contributing Factors to Delayed Attribution}
+Four interacting factors allowed a textbook misconfiguration to persist through two recovery cycles:
+\begin{itemize}
+    \item \textbf{Post-CI Confirmation Bias:} Testing occurred almost exclusively right after Github Actions runs. Because Staging saw little traffic between deployments, unrelated external compromises appeared tightly coupled to CI execution, reinforcing the wrong root-cause hypothesis.
+    \item \textbf{Misleading Symptom and Liveness Check:} Prior experience debugging CORS faults conditioned the team to treat frontend quirks as configuration bugs. When the backend surfaced \emph{``incorrect credentials''} instead of HTTP~500, and both \texttt{journalctl} and Docker's \texttt{mysqladmin ping} healthcheck stayed healthy, nothing signaled database tampering.
+    \item \textbf{Telemetry Blind Spot:} Centralized logging covered \texttt{systemd} services but excluded MySQL authentication logs, failed login spikes, DDL events (e.g., table drops or creations), and Docker network counters.
+    \item \textbf{Unpinned Defaults and Mental-Model Gap:} Relying on \texttt{ufw} as a universal host barrier created false confidence that tolerated a hardcoded \texttt{password} secret and \texttt{root} exposure, alongside an unpinned \texttt{mysql:latest} image tag lacking reproducible version control. This illustrates how defensive security scales directly with operator understanding of container packet flow rather than tool presence alone.
+\end{itemize}

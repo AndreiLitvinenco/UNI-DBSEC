@@ -1,8 +1,13 @@
 \section{Anatomy of the Misconfiguration}
+\label{sec:anatomy}
+
+\subsection{The Vulnerable Compose Configuration}
+Listing~\ref{lst:vulnerable-compose} shows the Staging database configuration at the center of the incident.
 
 \begin{lstlisting}[
     style=yamlstyle,
-    caption={Compromised Staging MySQL configuration exposing port on all host interfaces with trivial credentials.},
+    float=t,
+    caption={Compromised Staging MySQL configuration.},
     label={lst:vulnerable-compose}
   ]
   services:
@@ -26,3 +31,20 @@
   volumes:
     mysql-data:
   \end{lstlisting}
+
+\subsection{Netfilter Packet Flow: Why \texttt{ufw} Fails Silently}
+Understanding this silent bypass requires tracing how Linux Netfilter processes packets when Docker publishes a container port~\cite{dockerfirewalls,dockeriptables}:
+
+\begin{itemize}
+    \item \textbf{Scope of Standard \texttt{ufw} (\texttt{INPUT} and \texttt{OUTPUT} Chains):} On Ubuntu, \texttt{ufw} manages firewall policy primarily through the Netfilter \texttt{\textbf{INPUT}} and \texttt{\textbf{OUTPUT}} chains in the \texttt{filter} table, which govern packets destined for or originating from processes running directly on the host OS~\cite{dockerfirewalls}.
+    \item \textbf{Pre-Routing Destination NAT (\texttt{nat} Table, \texttt{PREROUTING} Chain):} When Docker publishes \texttt{"3306:3306"}, it inserts rules into the \texttt{DOCKER} chain within the \texttt{nat} table, hooked at \texttt{\textbf{PREROUTING}}~\cite{dockeriptables}. Because \texttt{PREROUTING} executes \emph{before} the kernel's routing decision and \emph{before} \texttt{INPUT} chain evaluation, any inbound TCP packet arriving on the public WAN interface (e.g., \texttt{eth0}) destined for \texttt{<vps\_public\_ip>:3306} undergoes \textbf{Destination NAT (DNAT)}~\cite{dockerfirewalls}. Its destination IP is rewritten to the container's private bridge address (e.g., \texttt{172.18.0.x}), and its destination port is rewritten to the container port if mapped differently~\cite{dockeriptables}.
+    \item \textbf{Routing Bypass into \texttt{FORWARD}:} Once DNAT rewrites the destination IP to the container's private bridge subnet, the kernel no longer treats the packet as destined for the host itself~\cite{dockerfirewalls}. Consequently, the packet is routed into the \texttt{\textbf{FORWARD}} chain of the \texttt{filter} table, \textbf{completely skipping \texttt{ufw}'s \texttt{INPUT} chain}~\cite{dockerfirewalls}.
+    \item \textbf{Evaluation Order in \texttt{FORWARD} (\texttt{DOCKER-USER} $\rightarrow$ \texttt{DOCKER}):} Inside the \texttt{FORWARD} chain, Docker directs traffic first to the \texttt{\textbf{DOCKER-USER}} chain (a user-reserved hook that Docker guarantees not to overwrite) and subsequently to the auto-generated \texttt{\textbf{DOCKER}} chain~\cite{dockeriptables}. By default, \texttt{DOCKER-USER} contains only a \texttt{RETURN} rule, passing traffic immediately to \texttt{DOCKER}, which explicitly \texttt{ACCEPT}s packets bound for published container ports and forwards them across the virtual bridge to the MySQL container.
+\end{itemize}
+
+%\begin{figure*}[t]
+%  \centering
+%  \includegraphics[width=\textwidth]{images/iptables-packet-flow.jpeg}
+%  \caption{Iptables Packet Flow: Standard, UFW \& Docker Chains.}
+%  \label{fig:your-diagram}
+%\end{figure*}

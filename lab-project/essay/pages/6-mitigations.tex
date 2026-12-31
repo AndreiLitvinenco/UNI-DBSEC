@@ -1,1 +1,200 @@
-\section{Mitigation \& Hardening Strategy}
+\section{Mitigation and Hardening Strategy}
+\label{sec:mitigations}
+
+Eliminating the failure modes identified in \texttt{Listing~\ref{lst:vulnerable-compose}} and reconstructed in Section~\ref{sec:incident-reconstruction} requires defense in depth rather than relying on any single firewall toggle or credential change. While binding the database port to loopback (\texttt{127.0.0.1:3306:3306}) resolved the immediate exposure, a resilient deployment stacks independent controls across host firewalling, container networking, granular packet filtering, upstream perimeter enforcement, database hygiene, and security observability. Table~\ref{tab:defense-in-depth} summarizes how each layer mitigates a distinct failure mode and highlights its operational trade-offs.
+
+\begin{table*}[t]
+\centering
+\caption{Defense-in-depth hardening matrix mapping each mitigation to the threats and gaps in the MySQL incident.}
+\label{tab:defense-in-depth}
+\small
+\begin{tabular}{p{2.4cm} p{3.2cm} p{4.2cm} p{5.2cm}}
+\toprule
+\textbf{Layer} & \textbf{Control / Tool} & \textbf{Failure Mode / Threat Addressed} & \textbf{Operational Notes \& Trade-Offs} \\
+\midrule
+Host Firewall Integration & \texttt{ufw-docker} (extending \texttt{ufw}) & Unintended WAN exposure caused by Docker bypassing \texttt{ufw}'s \texttt{INPUT} chain. & Simpler to manage than raw \texttt{iptables}; requires inspecting \texttt{/etc/ufw/after.rules} after upgrades. \\
+\addlinespace
+Container Networking & User-defined bridge (\texttt{internal: true}), DNS names & Published host ports (\texttt{0.0.0.0:3306}), static IP brittleness, outbound exfiltration. & Ideal when backend and DB are both containerized; host-based \texttt{systemd} services still require loopback binding. \\
+\addlinespace
+Kernel Packet Filtering & \texttt{iptables} (\texttt{DOCKER-USER} chain) & Lack of granular ACLs, source allowlisting, rate limits, and blocked-probe logs. & Evaluated after \texttt{DNAT}; must use \texttt{--ctorigdstport}, persist across reboots, and mirror in \texttt{ip6tables}. \\
+\addlinespace
+Upstream Perimeter & Dedicated external firewall (cloud / appliance) & Host-level rule drift, daemon bugs, VPS misconfiguration, and scan traffic saturation. & Independent of Docker and host kernel; adds minor policy management outside Compose. \\
+\addlinespace
+Identity \& Supply Chain & Docker secrets, pinned tags, least-privilege user & Trivial \texttt{MYSQL\_ROOT\_PASSWORD=password}, remote \texttt{root}, mutable \texttt{mysql:latest}. & Requires secret rotation workflow and periodic volume-aware backup/restore drills. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Docker-Aware Host Firewalling with \texttt{ufw-docker}}
+Standard \texttt{ufw} (installed on Ubuntu via \texttt{apt}) operates primarily on the Netfilter \texttt{INPUT} and \texttt{OUTPUT} chains for host-bound traffic, which explains why enabling \texttt{ufw} with only TCP ports \texttt{22}, \texttt{80}, and \texttt{443} failed to protect the published MySQL container. One possible workaround, disabling Docker's Netfilter integration entirely with \texttt{"iptables": false} in \texttt{/etc/docker/daemon.json}, breaks default bridge-to-WAN NAT and complicates container networking unless all forwarding rules are rebuilt manually.
+
+A more practical alternative is \texttt{ufw-docker} (note that while \texttt{ufw} itself ships through \texttt{apt}, \texttt{ufw-docker} is generally distributed via its upstream repository, \texttt{chaifeng/ufw-docker}, as a standalone management utility rather than in standard Ubuntu \texttt{apt} repositories; operators should review and verify the script source before deploying it, or check whether their environment provides an audited internal package). Rather than replacing Docker's networking stack, \texttt{ufw-docker} appends managed rules to \texttt{/etc/ufw/after.rules} targeting the \texttt{DOCKER-USER} chain. Once active, unsolicited external traffic routed to published container ports is blocked by default, restoring expected \texttt{ufw} behavior without disabling container NAT. Operators then expose only intended services through explicit \texttt{ufw route} rules, as shown in Listing~\ref{lst:ufw-docker-usage}.
+
+\begin{lstlisting}[
+  basicstyle=\ttfamily\scriptsize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  columns=fixed,
+  basewidth=0.52em,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  captionpos=t,
+  float=t,
+  caption={Example \texttt{ufw-docker} workflow enforcing explicit forwarding rules instead of allowing arbitrary published ports.},
+  label={lst:ufw-docker-usage}
+]
+# 1. Install rules into /etc/ufw/after.rules & reload ufw
+sudo ufw-docker install
+sudo systemctl restart ufw
+
+# 2. Verify blocked forwarding by default, then allow only
+#    intended web ports on a reverse-proxy container
+sudo ufw-docker allow nginx-proxy 80/tcp
+sudo ufw-docker allow nginx-proxy 443/tcp
+
+# 3. Never expose mysql-container globally; if temporary
+#    admin access is unavoidable, scope to a single IP:
+sudo ufw route allow proto tcp \
+  from 203.0.113.10 to any port 3306
+\end{lstlisting}
+
+\subsection{Internal-Only Docker Networks and Service-Name Resolution}
+The strongest container-level mitigation is to stop publishing database ports to the host altogether. Removing the \texttt{ports} directive eliminates the attack surface created by \texttt{0.0.0.0:3306} mapping and removes reliance on \texttt{iptables} forwarding exceptions. Instead, dependent services communicate over a user-defined Docker bridge network marked with \texttt{internal: true}.
+
+Inside a user-defined bridge network, Docker's embedded DNS server (\texttt{127.0.0.11}) automatically resolves service and container names (such as \texttt{mysql}) to their current private IP addresses. Referencing the database by service name (\texttt{mysql:3306}) rather than hardcoded container IPs eliminates breakage after container recreation and simplifies multi-service Compose stacks. Critically, setting \texttt{internal: true} provides two distinct boundaries: external hosts cannot reach the network, and containers attached solely to it cannot initiate outbound connections to the internet, limiting data exfiltration or payload retrieval even if the database engine is later compromised.
+
+\paragraph{Architectural Note for Host-Managed Services.}
+In the Staging setup reconstructed in Section~\ref{sec:incident-reconstruction}, the frontend and backend ran as host-level \texttt{systemd} processes rather than Docker containers. A host process cannot query Docker's internal DNS directly or traverse an \texttt{internal: true} network cleanly. Accordingly, two migration paths apply:
+\begin{enumerate}
+    \item \textbf{Preferred End-State (Full Containerization):} Containerize the backend API and attach it to both an external-facing reverse-proxy network and the isolated \texttt{db\_internal} network, leaving \texttt{mysql} attached exclusively to \texttt{db\_internal} with no published ports.
+    \item \textbf{Transitional Baseline (Host Backend):} If the backend remains under \texttt{systemd}, keep the database bound strictly to loopback (\texttt{127.0.0.1:3306:3306}) so only local host processes can connect, while completing backend containerization over time.
+\end{enumerate}
+
+Listing~\ref{lst:hardened-compose} presents a hardened Compose manifest incorporating internal networking, pinned image versioning, file-based secrets, least-privilege authentication, and minimal runtime privileges.
+
+\begin{lstlisting}[
+  style=yamlstyle,
+  float=t,
+  caption={Hardened Staging MySQL Compose stack removing published ports, isolating traffic on an \texttt{internal: true} bridge, pinning the image tag, and replacing hardcoded \texttt{root} credentials with Docker secrets.},
+  label={lst:hardened-compose}
+]
+services:
+  backend:
+    image: registry.example.com/app-backend:1.4.2
+    networks:
+      - app_edge
+      - db_internal
+    environment:
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_NAME=vcv_db
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.4
+    container_name: mysql-container
+    environment:
+      - MYSQL_ROOT_HOST=localhost
+      - MYSQL_ROOT_PASSWORD_FILE=/run/secrets/db_root_pw
+      - MYSQL_DATABASE=vcv_db
+      - MYSQL_USER=vcv_app
+      - MYSQL_PASSWORD_FILE=/run/secrets/db_app_pw
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./init-scripts:/docker-entrypoint-initdb.d:ro
+    networks:
+      - db_internal
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      timeout: 10s
+      retries: 10
+      interval: 5s
+    restart: unless-stopped
+
+networks:
+  app_edge:
+  db_internal:
+    internal: true
+
+volumes:
+  mysql-data:
+
+secrets:
+  db_root_pw:
+    file: ./secrets/mysql_root_password.txt
+  db_app_pw:
+    file: ./secrets/mysql_app_password.txt
+\end{lstlisting}
+
+\subsection{Granular Access Control Lists via \texttt{iptables}}
+Where teams need finer packet-level control than \texttt{ufw} abstractions expose, such as interface-scoped ACLs, connection-rate limiting, subnet segmentation, or explicit logging of blocked probes, rules should be written directly inside the \texttt{DOCKER-USER} chain. Docker guarantees that it will not overwrite custom rules placed in \texttt{DOCKER-USER}, and evaluates this chain within \texttt{FORWARD} before consulting the auto-generated \texttt{DOCKER} chain.
+
+A critical Netfilter subtlety applies when authoring these rules: because \texttt{PREROUTING} \texttt{DNAT} executes \emph{before} \texttt{FORWARD}, packets heading toward a published container port already carry the container's private destination IP (e.g., \texttt{172.18.0.x}) rather than the VPS's public IP, and their destination port may already be rewritten if the host and container ports differ. Rules matching published host ports should therefore filter on the original pre-DNAT destination port via \texttt{-m conntrack --ctorigdstport} rather than relying solely on \texttt{-d <public\_ip>} or \texttt{--dport}.
+
+Listing~\ref{lst:iptables-docker-user} illustrates a deterministic ruleset: the rules permit established return flows, allow only a dedicated administrative IP, log blocked probes with a rate limit (avoiding log-flood denial of service), drop all other external attempts to reach TCP~\texttt{3306}, and return remaining unmatched traffic to Docker's standard processing.
+
+\begin{lstlisting}[
+  basicstyle=\ttfamily\scriptsize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  float=t,
+  rulecolor=\color{codeframe},
+  columns=fixed,
+  basewidth=0.52em,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  captionpos=t,
+  caption={Granular \texttt{DOCKER-USER} ACLs.},
+  label={lst:iptables-docker-user}
+]
+# Start cleanly inside DOCKER-USER only (verify first)
+sudo iptables -F DOCKER-USER
+
+# 1. Allow return packets for established/related flows
+sudo iptables -A DOCKER-USER \
+  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 2. Allow trusted admin IP to reach published port 3306
+sudo iptables -A DOCKER-USER -i eth0 -s 203.0.113.10 \
+  -p tcp -m conntrack --ctorigdstport 3306 -j ACCEPT
+
+# 3. Rate-limit logging of unauthorized external probes
+sudo iptables -A DOCKER-USER -i eth0 -p tcp \
+  -m conntrack --ctorigdstport 3306 \
+  -m limit --limit 5/min --limit-burst 10 \
+  -j LOG --log-prefix "DOCKER-BLOCKED-MYSQL: "
+
+# 4. Explicitly drop all other WAN access to port 3306
+sudo iptables -A DOCKER-USER -i eth0 -p tcp \
+  -m conntrack --ctorigdstport 3306 -j DROP
+
+# 5. Return non-matching traffic to Docker's chains
+sudo iptables -A DOCKER-USER -j RETURN
+\end{lstlisting}
+
+To remain effective operationally, administrators should avoid managing \texttt{DOCKER-USER} simultaneously with both \texttt{ufw-docker} and ad-hoc \texttt{iptables -F} scripts; pick one single source of truth. Rules must also be persisted across reboots (e.g., via \texttt{iptables-persistent} / \texttt{netfilter-persistent} or \texttt{/etc/ufw/after.rules}), mirrored in \texttt{ip6tables} whenever IPv6 is enabled on the VPS, and audited on newer Linux hosts running the \texttt{iptables-nft} translation layer over \texttt{nftables}. For stricter brute-force dampening on any intentionally exposed port, supplementary \texttt{connlimit} or \texttt{recent} modules can cap concurrent connections or new SYNs per source IP.
+
+\subsection{External Dedicated Firewall in Front of the VPS}
+Every control placed inside the VPS shares fate with the host operating system: an accidental firewall flush, a misconfigured Compose deployment, a Docker daemon bug, or an automated reload error can silently re-expose internal services. Placing a dedicated firewall \emph{upstream} of the VPS network interface removes this single point of failure by enforcing perimeter policy before packets ever reach the host kernel or Docker's Netfilter hooks.
+
+In practice, this layer takes one of two forms depending on hosting architecture:
+\begin{itemize}
+    \item \textbf{Provider-Managed Cloud Firewalls / Security Groups:} Stateful hypervisor- or edge-level ACLs attached externally to the VPS instance. Because rules are evaluated outside the guest OS, Docker cannot bypass or overwrite them even when publishing \texttt{0.0.0.0:3306}.
+    \item \textbf{Dedicated Firewall Appliance:} A hardened virtual or hardware firewall (such as pfSense or OPNsense) terminating public ingress on a private routed subnet in front of application and database hosts, optionally providing site-to-site or WireGuard VPN access for administration.
+\end{itemize}
+
+A minimal baseline policy sets inbound traffic to \textbf{default deny}, permits TCP \texttt{80} and \texttt{443} only (narrowed to CDN or reverse-proxy IP ranges where feasible), restricts SSH (\texttt{22/tcp}) strictly to static management IPs or a VPN gateway, and unconditionally denies \texttt{3306/tcp}. Adding egress filtering at the same perimeter further limits compromised containers or hosts from pulling secondary payloads or reaching arbitrary extortion infrastructure, while absorbing continuous internet scan noise before it consumes VPS CPU and bandwidth.
+
+\subsection{Database Identity, Container Hygiene, and Recovery Readiness}
+Network isolation alone cannot compensate for weak internal authentication, as insider mistakes, server-side request forgery (SSRF), or lateral movement inside a compromised backend can still reach the database. Closing the non-network weaknesses from Listing~\ref{lst:vulnerable-compose} requires four practices:
+\begin{enumerate}
+    \item \textbf{Secret Hygiene and Least Privilege:} Replace hardcoded environment passwords with randomly generated high-entropy secrets mounted read-only via \texttt{MYSQL\_ROOT\_PASSWORD\_FILE} and \texttt{MYSQL\_PASSWORD\_FILE} (stored outside Git repositories with restrictive host file permissions such as \texttt{0600}). Set \texttt{MYSQL\_ROOT\_HOST=localhost} so \texttt{root} cannot authenticate remotely, and provision a dedicated \texttt{MYSQL\_USER} holding only the privileges required on \texttt{vcv\_db} (no global \texttt{FILE}, \texttt{SUPER}, or cross-schema grants).
+    \item \textbf{Reproducible Image Pinning:} Replace the mutable \texttt{mysql:latest} tag with an explicit Long-Term Support minor release (such as \texttt{mysql:8.4}) or an immutable SHA-256 digest, updating on a scheduled maintenance cycle to avoid unexpected major-version behavior changes or regressions.
+    \item \textbf{Container Runtime Hardening:} Mount \texttt{./init-scripts} read-only (\texttt{:ro}), apply \texttt{no-new-privileges:true} to block privilege escalation inside the container, and avoid mounting the Docker socket (\texttt{/var/run/docker.sock}) into web or database services.
+    \item \textbf{Verified, Volume-Aware Backups:} Because MySQL persists data in the \texttt{mysql-data} named volume, simply restarting a compromised container retains tampered state and skips \texttt{/docker-entrypoint-initdb.d}. Automated encrypted dumps (\texttt{mysqldump} or physical backups) must be shipped off-host to immutable or cold storage, accompanied by periodic restore tests onto clean volumes.
+\end{enumerate}
